@@ -5,10 +5,10 @@ use crate::rules::Severity;
 
 fn color_severity(sev: &str) -> ColoredString {
     match sev {
-        "CRITICAL" => sev.red().bold(),
-        "HIGH" => sev.bright_red().bold(),
-        "MEDIUM" => sev.yellow().bold(),
-        "LOW" => sev.cyan(),
+        "CRÍTICA" | "CRÍTICO" | "CRITICAL" => sev.red().bold(),
+        "ALTA" | "ALTO" | "HIGH" => sev.bright_red().bold(),
+        "MÉDIA" | "MÉDIO" | "MEDIUM" => sev.yellow().bold(),
+        "BAIXA" | "BAIXO" | "LOW" => sev.cyan(),
         _ => sev.normal(),
     }
 }
@@ -38,11 +38,11 @@ pub fn print_banner() {
     }
     println!(
         "  {} {} {} {} {}",
-        "v0.3.0".bright_green().bold(),
+        "v0.4.0".bright_green().bold(),
         "•".dimmed(),
-        "Blue Team Forensic Log Analyzer".white().bold(),
+        "Analisador Forense de Logs para Blue Team".white().bold(),
         "•".dimmed(),
-        "Powered by Rust".bright_cyan()
+        "Feito em Rust".bright_cyan()
     );
     println!(
         "  {}",
@@ -52,10 +52,11 @@ pub fn print_banner() {
 
 pub fn print_summary(report: &AnalysisReport) {
     println!(
-        "\n{} {} file(s) scanned | {} lines parsed",
+        "\n{} {} arquivo(s) analisado(s) | {} linha(s) processada(s) | Risco geral: {}",
         "[*]".bright_cyan().bold(),
         report.files_scanned,
-        report.total_lines
+        report.total_lines,
+        color_severity(&report.overall_risk)
     );
 
     if !report.formats.is_empty() {
@@ -64,11 +65,11 @@ pub fn print_summary(report: &AnalysisReport) {
             .iter()
             .map(|(k, v)| format!("{k}: {v}"))
             .collect();
-        println!("{} Formats: {}", "[*]".bright_cyan().bold(), fmts.join(" | "));
+        println!("{} Formatos detectados: {}", "[*]".bright_cyan().bold(), fmts.join(" | "));
     }
 
     if !report.correlations.is_empty() {
-        println!("\n{}", "── Blue Team Correlation Alerts ───────────────────────────────".bold());
+        println!("\n{}", "── Alertas de Correlação (Blue Team) ──────────────────────────".bold());
         for c in &report.correlations {
             println!(
                 "  [{:8}] {} ({}) — {}",
@@ -81,8 +82,8 @@ pub fn print_summary(report: &AnalysisReport) {
     }
 
     if !report.severities.is_empty() {
-        println!("\n{}", "── Evidence Summary by Severity ───────────────────────────────".bold());
-        for sev in ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"] {
+        println!("\n{}", "── Resumo de Evidências por Severidade ────────────────────────".bold());
+        for sev in ["CRÍTICA", "ALTA", "MÉDIA", "BAIXA", "INFO"] {
             if let Some(count) = report.severities.get(sev) {
                 println!("  {:10} {}", color_severity(sev), count.to_string().bold());
             }
@@ -90,7 +91,7 @@ pub fn print_summary(report: &AnalysisReport) {
     }
 
     if !report.rule_hits.is_empty() {
-        println!("\n{}", "── Triggered Rules ────────────────────────────────────────────".bold());
+        println!("\n{}", "── Regras Acionadas ───────────────────────────────────────────".bold());
         for r in &report.rule_hits {
             let mitre = r.mitre.as_deref().unwrap_or("-");
             println!(
@@ -105,16 +106,16 @@ pub fn print_summary(report: &AnalysisReport) {
     }
 
     if !report.top_ips.is_empty() {
-        println!("\n{}", "── Top Suspect / Active IPs (by Risk Score) ───────────────────".bold());
+        println!("\n{}", "── Top IPs Suspeitos / Ativos (por Score de Risco) ────────────".bold());
         println!(
-            "  {:18} {:>7} {:>8} {:>7} {:>6} {:>6} {:>8}",
+            "  {:18} {:>7} {:>8} {:>7} {:>7} {:>6} {:>8}",
             "IP".dimmed(),
             "REQS".dimmed(),
             "4xx/5xx".dimmed(),
-            "HITS".dimmed(),
-            "RULES".dimmed(),
-            "FILES".dimmed(),
-            "RISK".dimmed()
+            "ACHADOS".dimmed(),
+            "REGRAS".dimmed(),
+            "ARQS".dimmed(),
+            "RISCO".dimmed()
         );
         for ip in &report.top_ips {
             let risk = if ip.risk_score >= 50 {
@@ -125,7 +126,7 @@ pub fn print_summary(report: &AnalysisReport) {
                 ip.risk_score.to_string().normal()
             };
             println!(
-                "  {:18} {:>7} {:>8} {:>7} {:>6} {:>6} {:>8}",
+                "  {:18} {:>7} {:>8} {:>7} {:>7} {:>6} {:>8}",
                 ip.ip,
                 ip.requests,
                 ip.errors_4xx_5xx,
@@ -143,11 +144,11 @@ pub fn print_summary(report: &AnalysisReport) {
             .iter()
             .map(|(k, v)| format!("{k}: {v}"))
             .collect();
-        println!("\n{} HTTP Status Codes: {}", "[*]".bright_cyan().bold(), sc.join(" | "));
+        println!("\n{} Códigos de Status HTTP: {}", "[*]".bright_cyan().bold(), sc.join(" | "));
     }
 
     if !report.top_paths.is_empty() {
-        println!("\n{}", "── Top Requested Paths ────────────────────────────────────────".bold());
+        println!("\n{}", "── Rotas Mais Requisitadas ────────────────────────────────────".bold());
         for (p, count) in &report.top_paths {
             println!("  {:>6}  {}", count.to_string().bold(), p);
         }
@@ -156,12 +157,12 @@ pub fn print_summary(report: &AnalysisReport) {
 
 pub fn print_findings(report: &AnalysisReport, limit: usize) {
     if report.findings.is_empty() {
-        println!("\n{} No evidence matched the selected threshold.", "[+]".green().bold());
+        println!("\n{} Nenhuma evidência encontrada com os filtros selecionados.", "[+]".green().bold());
         return;
     }
     println!(
-        "\n{} ({} shown of {} captured)",
-        "── Evidence Samples ───────────────────────────────────────────".bold(),
+        "\n{} ({} exibida(s) de {} capturada(s))",
+        "── Amostras de Evidências ─────────────────────────────────────".bold(),
         report.findings.len().min(limit),
         report.findings.len()
     );
@@ -185,10 +186,10 @@ pub fn print_findings(report: &AnalysisReport, limit: usize) {
 
 pub fn print_timeline(report: &AnalysisReport) {
     if report.timeline.is_empty() {
-        println!("\n{} No timestamps detected for timeline.", "[!]".yellow().bold());
+        println!("\n{} Nenhum timestamp encontrado para gerar a timeline.", "[!]".yellow().bold());
         return;
     }
-    println!("\n{}", "── Activity Timeline ──────────────────────────────────────────".bold());
+    println!("\n{}", "── Timeline de Atividade (por hora) ───────────────────────────".bold());
     let max_val = report.timeline.values().copied().max().unwrap_or(1);
     let bar_width = 36usize;
     for (bucket, count) in &report.timeline {
@@ -200,8 +201,8 @@ pub fn print_timeline(report: &AnalysisReport) {
 
 pub fn print_custom_matches(report: &AnalysisReport, limit: usize) {
     println!(
-        "\n{} ({} shown of {} matches)",
-        "── Custom Pattern Hunt Results ────────────────────────────────".bold(),
+        "\n{} ({} exibida(s) de {} ocorrência(s))",
+        "── Resultados da Caça por Padrão ──────────────────────────────".bold(),
         report.custom_matches.len().min(limit),
         report.custom_matches.len()
     );
@@ -211,7 +212,7 @@ pub fn print_custom_matches(report: &AnalysisReport, limit: usize) {
 }
 
 pub fn print_iocs(bundle: &IocBundle) {
-    println!("\n{}", "── Extracted Indicators of Compromise (IoCs) ──────────────────".bold());
+    println!("\n{}", "── Indicadores de Comprometimento (IoCs) Extraídos ────────────".bold());
     let section = |label: &str, items: &std::collections::BTreeSet<String>| {
         if !items.is_empty() {
             println!("\n  {} ({}):", label.bright_white().bold(), items.len());
@@ -219,37 +220,37 @@ pub fn print_iocs(bundle: &IocBundle) {
                 println!("    - {it}");
             }
             if items.len() > 50 {
-                println!("    ... (+{} more, use --json to export all)", items.len() - 50);
+                println!("    ... (+{} itens, use --json para exportar todos)", items.len() - 50);
             }
         }
     };
-    section("IPv4 Addresses", &bundle.ips);
+    section("Endereços IPv4", &bundle.ips);
     section("URLs", &bundle.urls);
-    section("Emails", &bundle.emails);
-    section("SHA-256 Hashes", &bundle.hashes_sha256);
-    section("SHA-1 Hashes", &bundle.hashes_sha1);
-    section("MD5 Hashes", &bundle.hashes_md5);
+    section("E-mails", &bundle.emails);
+    section("Hashes SHA-256", &bundle.hashes_sha256);
+    section("Hashes SHA-1", &bundle.hashes_sha1);
+    section("Hashes MD5", &bundle.hashes_md5);
 }
 
 pub fn render_markdown(report: &AnalysisReport) -> String {
     let mut md = String::new();
-    md.push_str(&format!("# LogHound v{} — Incident Analysis Report\n\n", report.version));
+    md.push_str(&format!("# LogHound v{} — Relatório Forense de Incidentes\n\n", report.version));
     md.push_str(&format!(
-        "- **Files scanned:** {}\n- **Lines parsed:** {}\n",
-        report.files_scanned, report.total_lines
+        "- **Arquivos analisados:** {}\n- **Linhas processadas:** {}\n- **Risco geral:** **{}**\n",
+        report.files_scanned, report.total_lines, report.overall_risk
     ));
     if !report.formats.is_empty() {
         let fmts: Vec<String> = report.formats.iter().map(|(k, v)| format!("{k}: {v}")).collect();
-        md.push_str(&format!("- **Formats:** {}\n", fmts.join(", ")));
+        md.push_str(&format!("- **Formatos detectados:** {}\n", fmts.join(", ")));
     }
     if !report.correlations.is_empty() {
-        md.push_str("\n## Correlation Alerts\n\n| Severity | IP | Alert | Detail |\n|---|---|---|---|\n");
+        md.push_str("\n## Alertas de Correlação\n\n| Severidade | IP | Alerta | Detalhe |\n|---|---|---|---|\n");
         for c in &report.correlations {
             md.push_str(&format!("| {} | `{}` | {} | {} |\n", c.severity, c.ip, c.title, c.detail));
         }
     }
     if !report.rule_hits.is_empty() {
-        md.push_str("\n## Triggered Rules\n\n| Severity | Rule ID | MITRE | Count | Description |\n|---|---|---|---:|---|\n");
+        md.push_str("\n## Regras Acionadas\n\n| Severidade | Regra | MITRE | Ocorrências | Descrição |\n|---|---|---|---:|---|\n");
         for r in &report.rule_hits {
             md.push_str(&format!(
                 "| {} | `{}` | {} | {} | {} |\n",
@@ -262,7 +263,7 @@ pub fn render_markdown(report: &AnalysisReport) -> String {
         }
     }
     if !report.top_ips.is_empty() {
-        md.push_str("\n## Top Suspect / Active IPs\n\n| IP | Requests | 4xx/5xx | Hits | Rules | Files | Risk Score |\n|---|---:|---:|---:|---:|---:|---:|\n");
+        md.push_str("\n## Top IPs Suspeitos / Ativos\n\n| IP | Reqs | 4xx/5xx | Achados | Regras | Arquivos | Risco |\n|---|---:|---:|---:|---:|---:|---:|\n");
         for ip in &report.top_ips {
             md.push_str(&format!(
                 "| `{}` | {} | {} | {} | {} | {} | **{}** |\n",
@@ -271,7 +272,7 @@ pub fn render_markdown(report: &AnalysisReport) -> String {
         }
     }
     if !report.findings.is_empty() {
-        md.push_str("\n## Sample Evidence (first 30)\n\n");
+        md.push_str("\n## Amostras de Evidências (até 30)\n\n");
         for f in report.findings.iter().take(30) {
             md.push_str(&format!(
                 "- **[{}]** `{}` (`{}:{}`) — `{}`\n",
@@ -293,17 +294,27 @@ fn esc_html(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
+fn sev_css(sev: Severity) -> &'static str {
+    match sev {
+        Severity::Critical => "critical",
+        Severity::High => "high",
+        Severity::Medium => "medium",
+        Severity::Low => "low",
+        Severity::Info => "info",
+    }
+}
+
 pub fn render_html(report: &AnalysisReport) -> String {
-    let crit = *report.severities.get("CRITICAL").unwrap_or(&0);
-    let high = *report.severities.get("HIGH").unwrap_or(&0);
-    let med = *report.severities.get("MEDIUM").unwrap_or(&0);
-    let low = *report.severities.get("LOW").unwrap_or(&0);
+    let crit = *report.severities.get("CRÍTICA").unwrap_or(&0);
+    let high = *report.severities.get("ALTA").unwrap_or(&0);
+    let med = *report.severities.get("MÉDIA").unwrap_or(&0);
+    let low = *report.severities.get("BAIXA").unwrap_or(&0);
 
     let mut corr_rows = String::new();
     for c in &report.correlations {
         corr_rows.push_str(&format!(
             "<tr><td><span class='badge {}'>{}</span></td><td><code>{}</code></td><td><strong>{}</strong></td><td>{}</td></tr>",
-            c.severity.to_string().to_lowercase(),
+            sev_css(c.severity),
             c.severity,
             esc_html(&c.ip),
             esc_html(&c.title),
@@ -315,7 +326,7 @@ pub fn render_html(report: &AnalysisReport) -> String {
     for r in &report.rule_hits {
         rule_rows.push_str(&format!(
             "<tr><td><span class='badge {}'>{}</span></td><td><code>{}</code></td><td>{}</td><td class='num'>{}</td><td>{}</td></tr>",
-            r.severity.to_string().to_lowercase(),
+            sev_css(r.severity),
             r.severity,
             esc_html(&r.rule_id),
             esc_html(r.mitre.as_deref().unwrap_or("-")),
@@ -336,7 +347,7 @@ pub fn render_html(report: &AnalysisReport) -> String {
     for f in report.findings.iter().take(100) {
         find_rows.push_str(&format!(
             "<tr><td><span class='badge {}'>{}</span></td><td><code>{}</code></td><td><code>{}:{}</code></td><td class='snip'><code>{}</code></td></tr>",
-            f.severity.to_string().to_lowercase(),
+            sev_css(f.severity),
             f.severity,
             esc_html(&f.rule_id),
             esc_html(&f.file),
@@ -348,12 +359,12 @@ pub fn render_html(report: &AnalysisReport) -> String {
     let corr_section = if corr_rows.is_empty() {
         String::new()
     } else {
-        format!("<section><h2>Blue Team Correlation Alerts</h2><table><thead><tr><th>Severity</th><th>IP</th><th>Alert</th><th>Detail</th></tr></thead><tbody>{corr_rows}</tbody></table></section>")
+        format!("<section><h2>Alertas de Correlação (Blue Team)</h2><table><thead><tr><th>Severidade</th><th>IP</th><th>Alerta</th><th>Detalhe</th></tr></thead><tbody>{corr_rows}</tbody></table></section>")
     };
 
     format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>LogHound v{ver} — Forensic Report</title>
+        r#"<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LogHound v{ver} — Relatório Forense</title>
 <style>
 :root{{--bg:#0b1120;--card:#111827;--bd:#1f2937;--tx:#e5e7eb;--mu:#9ca3af;--ac:#38bdf8}}
 *{{box-sizing:border-box}}body{{margin:0;background:var(--bg);color:var(--tx);font-family:system-ui,-apple-system,Segoe UI,sans-serif;padding:24px}}
@@ -375,23 +386,24 @@ code{{background:#0b1120;padding:2px 6px;border-radius:5px;color:#7dd3fc;font-si
 .critical{{background:#7f1d1d;color:#fecaca}}.high{{background:#7c2d12;color:#fed7aa}}
 .medium{{background:#713f12;color:#fef08a}}.low{{background:#0c4a6e;color:#bae6fd}}.info{{background:#1f2937;color:#d1d5db}}
 </style></head><body><div class="wrap">
-<header><h1>LogHound v{ver} — Forensic Incident Report</h1>
-<p>{files} file(s) scanned &bull; {lines} lines parsed &bull; Generated by LogHound Blue Team Edition</p></header>
+<header><h1>LogHound v{ver} — Relatório Forense de Incidentes</h1>
+<p>{files} arquivo(s) analisado(s) &bull; {lines} linha(s) processada(s) &bull; Risco geral: <strong>{overall}</strong></p></header>
 <div class="grid">
-  <div class="kpi"><div class="lbl">Lines Parsed</div><div class="val">{lines}</div></div>
-  <div class="kpi"><div class="lbl">Critical</div><div class="val" style="color:#f87171">{crit}</div></div>
-  <div class="kpi"><div class="lbl">High</div><div class="val" style="color:#fb923c">{high}</div></div>
-  <div class="kpi"><div class="lbl">Medium</div><div class="val" style="color:#facc15">{med}</div></div>
-  <div class="kpi"><div class="lbl">Low</div><div class="val" style="color:#38bdf8">{low}</div></div>
+  <div class="kpi"><div class="lbl">Linhas</div><div class="val">{lines}</div></div>
+  <div class="kpi"><div class="lbl">Crítica</div><div class="val" style="color:#f87171">{crit}</div></div>
+  <div class="kpi"><div class="lbl">Alta</div><div class="val" style="color:#fb923c">{high}</div></div>
+  <div class="kpi"><div class="lbl">Média</div><div class="val" style="color:#facc15">{med}</div></div>
+  <div class="kpi"><div class="lbl">Baixa</div><div class="val" style="color:#38bdf8">{low}</div></div>
 </div>
 {corr_section}
-<section><h2>Triggered Rules</h2><table><thead><tr><th>Severity</th><th>Rule ID</th><th>MITRE</th><th class="num">Count</th><th>Description</th></tr></thead><tbody>{rule_rows}</tbody></table></section>
-<section><h2>Top Suspect / Active IPs</h2><table><thead><tr><th>IP</th><th class="num">Reqs</th><th class="num">4xx/5xx</th><th class="num">Hits</th><th class="num">Rules</th><th class="num">Files</th><th class="num">Risk</th></tr></thead><tbody>{ip_rows}</tbody></table></section>
-<section><h2>Evidence Samples (up to 100)</h2><table><thead><tr><th>Severity</th><th>Rule</th><th>Location</th><th>Log Line</th></tr></thead><tbody>{find_rows}</tbody></table></section>
+<section><h2>Regras Acionadas</h2><table><thead><tr><th>Severidade</th><th>Regra</th><th>MITRE</th><th class="num">Ocorrências</th><th>Descrição</th></tr></thead><tbody>{rule_rows}</tbody></table></section>
+<section><h2>Top IPs Suspeitos / Ativos</h2><table><thead><tr><th>IP</th><th class="num">Reqs</th><th class="num">4xx/5xx</th><th class="num">Achados</th><th class="num">Regras</th><th class="num">Arqs</th><th class="num">Risco</th></tr></thead><tbody>{ip_rows}</tbody></table></section>
+<section><h2>Amostras de Evidências (até 100)</h2><table><thead><tr><th>Severidade</th><th>Regra</th><th>Local</th><th>Linha de Log</th></tr></thead><tbody>{find_rows}</tbody></table></section>
 </div></body></html>"#,
         ver = esc_html(&report.version),
         files = report.files_scanned,
         lines = report.total_lines,
+        overall = esc_html(&report.overall_risk),
         crit = crit,
         high = high,
         med = med,

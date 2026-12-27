@@ -3,18 +3,20 @@ mod parser;
 mod report;
 mod rules;
 
+use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use clap_complete::{generate, Shell};
 use colored::Colorize;
 use regex::Regex;
 
-use crate::analyzer::{analyze_paths, extract_iocs, ScanOptions};
+use crate::analyzer::{analyze_paths, extract_iocs, load_allowlist, ScanOptions};
 use crate::parser::parse_line;
 use crate::report::{
     print_banner, print_custom_matches, print_findings, print_iocs, print_summary, print_timeline,
@@ -28,10 +30,10 @@ use crate::rules::{
 #[command(
     name = "loghound",
     version,
-    about = "Blue Team forensic log analyzer, correlation engine, and IoC hunter in Rust"
+    about = "Analisador forense de logs, motor de correlação e caçador de IoCs para Blue Team em Rust"
 )]
 struct Cli {
-    /// Disable ANSI color output
+    /// Desativa cores ANSI na saída
     #[arg(long, global = true)]
     no_color: bool,
 
@@ -62,103 +64,117 @@ impl From<SeverityArg> for Severity {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Scan log files or directories (supports .gz) with correlation and risk scoring
+    /// Analisa arquivos ou pastas de logs em paralelo (suporta .gz e '-' via stdin)
     Scan {
-        /// Path to a log file or directory
+        /// Caminho do arquivo, pasta ou '-' para ler da entrada padrão (pipe)
         path: PathBuf,
-        /// Minimum severity to report
+        /// Severidade mínima a exibir
         #[arg(short, long, value_enum, default_value_t = SeverityArg::Low)]
         severity: SeverityArg,
-        /// Filter findings by category (web, auth, recon, infra, secrets)
+        /// Filtra por categoria (web, auth, recon, infra, secrets)
         #[arg(short, long)]
         category: Option<String>,
-        /// Filter all analysis to a single source IP
+        /// Filtra toda a análise para um único IP de origem
         #[arg(long)]
         ip: Option<String>,
-        /// Exclude lines matching this regex
+        /// Arquivo com IPs confiáveis (allowlist) para ignorar ruído
+        #[arg(long)]
+        allowlist: Option<PathBuf>,
+        /// Ignora linhas que correspondam a esta regex
         #[arg(short, long)]
         exclude: Option<String>,
-        /// Load additional YAML detection rules file
+        /// Data/hora inicial (ex.: "2026-12-26 10:00:00")
+        #[arg(long)]
+        since: Option<String>,
+        /// Data/hora final (ex.: "2026-12-26 18:00:00")
+        #[arg(long)]
+        until: Option<String>,
+        /// Carrega regras adicionais de um arquivo YAML
         #[arg(short, long)]
         rules: Option<PathBuf>,
-        /// Maximum evidence samples to display in terminal
+        /// Quantidade máxima de amostras exibidas no terminal
         #[arg(short, long, default_value_t = 25)]
         limit: usize,
-        /// Maximum findings to keep in memory / JSON export
+        /// Máximo de achados mantidos em memória / exportação JSON
         #[arg(long, default_value_t = 5000)]
         max_findings: usize,
-        /// Top N IPs and paths to display
+        /// Top N IPs e rotas exibidos
         #[arg(long, default_value_t = 10)]
         top: usize,
-        /// Export full structured report as JSON to file
+        /// Exporta relatório estruturado em JSON
         #[arg(short, long)]
         output: Option<PathBuf>,
-        /// Export incident report as Markdown to file
+        /// Exporta relatório de incidente em Markdown
         #[arg(long)]
         md: Option<PathBuf>,
-        /// Export executive dark-mode HTML dashboard report to file
+        /// Exporta dashboard executivo dark-mode em HTML
         #[arg(long)]
         html: Option<PathBuf>,
-        /// Print raw JSON report to stdout
+        /// Imprime o JSON bruto na saída padrão
         #[arg(long)]
         json: bool,
     },
-    /// Watch a log file in real time (like tail -f) and alert on detections
+    /// Monitora um log em tempo real (tipo tail -f) com alertas instantâneos
     Watch {
-        /// Path to a log file to monitor
+        /// Arquivo de log a monitorar
         path: PathBuf,
-        /// Minimum severity to alert on
+        /// Severidade mínima para alertar
         #[arg(short, long, value_enum, default_value_t = SeverityArg::Low)]
         severity: SeverityArg,
-        /// Load additional YAML detection rules file
+        /// Carrega regras adicionais de um arquivo YAML
         #[arg(short, long)]
         rules: Option<PathBuf>,
     },
-    /// Hunt for a custom regex pattern across any log file or directory (supports .gz)
+    /// Caça qualquer padrão regex em arquivos ou pastas (suporta .gz e '-')
     Hunt {
-        /// Path to a log file or directory
+        /// Caminho do arquivo, pasta ou '-' para ler via stdin
         path: PathBuf,
-        /// Regex pattern to hunt for
+        /// Expressão regular (regex) a procurar
         #[arg(short, long)]
         pattern: String,
-        /// Case-insensitive matching
+        /// Ignora maiúsculas/minúsculas
         #[arg(short, long)]
         ignore_case: bool,
-        /// Filter to a single source IP
+        /// Filtra para um único IP
         #[arg(long)]
         ip: Option<String>,
-        /// Maximum matches to display
+        /// Quantidade máxima de ocorrências exibidas
         #[arg(short, long, default_value_t = 50)]
         limit: usize,
     },
-    /// Extract unique Indicators of Compromise (IPs, URLs, emails, MD5/SHA1/SHA256)
+    /// Extrai IoCs únicos (IPv4, URLs, e-mails, MD5, SHA-1 e SHA-256)
     Ioc {
-        /// Path to a log file or directory
+        /// Caminho do arquivo, pasta ou '-' para ler via stdin
         path: PathBuf,
-        /// Print raw JSON IoC bundle to stdout
+        /// Imprime o JSON bruto na saída padrão
         #[arg(long)]
         json: bool,
-        /// Export JSON IoC bundle to file
+        /// Salva o bundle de IoCs em JSON
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
-    /// Show an activity timeline histogram grouped by hour
+    /// Exibe histograma de atividade agrupado por hora
     Timeline {
-        /// Path to a log file or directory
+        /// Caminho do arquivo, pasta ou '-' para ler via stdin
         path: PathBuf,
-        /// Filter timeline to a single IP
+        /// Filtra timeline para um único IP
         #[arg(long)]
         ip: Option<String>,
     },
-    /// List all built-in (and optional custom YAML) detection rules
+    /// Lista todas as regras embutidas (e opcionais em YAML)
     Rules {
         #[arg(short, long)]
         rules: Option<PathBuf>,
     },
-    /// Generate a sample custom YAML rules template
+    /// Gera um modelo de regras customizadas em YAML
     InitRules {
         #[arg(default_value = "loghound-rules.yaml")]
         output: PathBuf,
+    },
+    /// Gera autocompletar para o terminal (bash, zsh, fish)
+    Completions {
+        /// Shell alvo (bash, zsh, fish, powershell, elvish)
+        shell: Shell,
     },
 }
 
@@ -174,11 +190,11 @@ fn collect_rules(custom: Option<&PathBuf>) -> Result<Vec<CompiledRule>> {
 fn watch_file(path: &PathBuf, rules: &[CompiledRule], min_sev: Severity) -> Result<()> {
     print_banner();
     println!(
-        "\n{} Watching {} (Ctrl+C to stop)...",
+        "\n{} Monitorando {} (Ctrl+C para sair)...",
         "[*]".bright_cyan().bold(),
         path.display().to_string().bright_white().bold()
     );
-    let file = File::open(path).with_context(|| format!("Failed to open {}", path.display()))?;
+    let file = File::open(path).with_context(|| format!("Falha ao abrir {}", path.display()))?;
     let mut reader = BufReader::new(file);
     let mut pos = reader.seek(SeekFrom::End(0))?;
     let mut line_no = 0usize;
@@ -187,11 +203,10 @@ fn watch_file(path: &PathBuf, rules: &[CompiledRule], min_sev: Severity) -> Resu
     loop {
         let meta = fs::metadata(path)?;
         if meta.len() < pos {
-            // File truncated/rotated
             let f = File::open(path)?;
             reader = BufReader::new(f);
             pos = 0;
-            println!("{} Log file rotated/truncated, resetting cursor.", "[!]".yellow().bold());
+            println!("{} Arquivo rotacionado/truncado, reiniciando leitura.", "[!]".yellow().bold());
         }
         let mut line = String::new();
         let bytes = reader.read_line(&mut line)?;
@@ -206,10 +221,10 @@ fn watch_file(path: &PathBuf, rules: &[CompiledRule], min_sev: Severity) -> Resu
             let hits = evaluate_entry(&entry, rules, min_sev, None);
             for h in hits {
                 let sev = match h.severity {
-                    Severity::Critical => "CRITICAL".red().bold(),
-                    Severity::High => "HIGH".bright_red().bold(),
-                    Severity::Medium => "MEDIUM".yellow().bold(),
-                    Severity::Low => "LOW".cyan(),
+                    Severity::Critical => "CRÍTICA".red().bold(),
+                    Severity::High => "ALTA".bright_red().bold(),
+                    Severity::Medium => "MÉDIA".yellow().bold(),
+                    Severity::Low => "BAIXA".cyan(),
                     Severity::Info => "INFO".normal(),
                 };
                 let mitre = h
@@ -226,22 +241,28 @@ fn watch_file(path: &PathBuf, rules: &[CompiledRule], min_sev: Severity) -> Resu
 }
 
 fn print_quick_examples() {
-    println!("\n{}", "Quick Examples:".bright_cyan().bold());
-    println!("  {}  {}", "loghound ~/Downloads/nginx.error.log".bright_white(), "# zero-flag instant scan".dimmed());
-    println!("  {}  {}", "loghound scan /var/log/nginx --html report.html".bright_white(), "# SOC HTML dashboard".dimmed());
-    println!("  {}  {}", "loghound watch /var/log/auth.log".bright_white(), "# real-time monitoring".dimmed());
-    println!("  {}  {}", "loghound ioc /var/log/nginx --json".bright_white(), "# extract IPs, URLs & hashes".dimmed());
+    println!("\n{}", "Exemplos Rápidos:".bright_cyan().bold());
+    println!("  {}  {}", "loghound ~/Downloads/nginx.error.log".bright_white(), "# scan instantâneo sem subcomando".dimmed());
+    println!("  {}  {}", "journalctl -u nginx | loghound -".bright_white(), "# leitura direta via pipe (stdin)".dimmed());
+    println!("  {}  {}", "loghound scan /var/log/nginx --html report.html".bright_white(), "# dashboard HTML dark-mode".dimmed());
+    println!("  {}  {}", "loghound watch /var/log/auth.log".bright_white(), "# monitoramento em tempo real".dimmed());
+    println!("  {}  {}", "loghound ioc /var/log/nginx --json".bright_white(), "# extrai IPs, URLs e hashes".dimmed());
+    println!("  {}  {}", "loghound completions zsh > ~/.zfunc/_loghound".bright_white(), "# autocompletar no Zsh".dimmed());
     println!();
 }
 
 fn main() -> Result<()> {
-    // Allow zero-flag usage: `loghound <path>` -> treated as `loghound scan <path>`
+    // Uso direto sem subcomando: `loghound <caminho>` ou `loghound --no-color -`
     let mut raw_args: Vec<String> = std::env::args().collect();
-    if raw_args.len() >= 2 {
-        let first = raw_args[1].as_str();
-        let known = ["scan", "watch", "hunt", "ioc", "timeline", "rules", "init-rules", "help", "-h", "--help", "-V", "--version", "--no-color"];
-        if !known.contains(&first) && !first.starts_with('-') && PathBuf::from(first).exists() {
-            raw_args.insert(1, "scan".to_string());
+    if let Some(pos) = raw_args.iter().skip(1).position(|a| a != "--no-color") {
+        let idx = pos + 1;
+        let first = raw_args[idx].as_str();
+        let known = [
+            "scan", "watch", "hunt", "ioc", "timeline", "rules", "init-rules",
+            "completions", "help", "-h", "--help", "-V", "--version",
+        ];
+        if first == "-" || (!known.contains(&first) && !first.starts_with('-') && PathBuf::from(first).exists()) {
+            raw_args.insert(idx, "scan".to_string());
         }
     }
 
@@ -253,7 +274,6 @@ fn main() -> Result<()> {
     let command = match cli.command {
         Some(cmd) => cmd,
         None => {
-            use clap::CommandFactory;
             print_banner();
             Cli::command().print_help()?;
             print_quick_examples();
@@ -267,7 +287,10 @@ fn main() -> Result<()> {
             severity,
             category,
             ip,
+            allowlist,
             exclude,
+            since,
+            until,
             rules,
             limit,
             max_findings,
@@ -278,8 +301,12 @@ fn main() -> Result<()> {
             json,
         } => {
             let compiled_rules = collect_rules(rules.as_ref())?;
+            let allow_set = match allowlist {
+                Some(ref ap) => load_allowlist(ap)?,
+                None => HashSet::new(),
+            };
             let exclude_re = match exclude {
-                Some(ref p) => Some(Regex::new(p).context("Invalid exclude regex")?),
+                Some(ref p) => Some(Regex::new(p).context("Regex de exclusão inválida")?),
                 None => None,
             };
             let opts = ScanOptions {
@@ -288,24 +315,27 @@ fn main() -> Result<()> {
                 exclude_regex: exclude_re.as_ref(),
                 ip_filter: ip.as_deref(),
                 category_filter: category.as_deref(),
+                allowlist: &allow_set,
+                since: since.as_deref(),
+                until: until.as_deref(),
                 max_findings,
                 top_n: top,
             };
             let report = analyze_paths(&path, &compiled_rules, &opts)?;
             if let Some(out_path) = output {
                 fs::write(&out_path, serde_json::to_string_pretty(&report)?)
-                    .with_context(|| format!("Failed to write report to {}", out_path.display()))?;
-                println!("[+] JSON report saved to {}", out_path.display());
+                    .with_context(|| format!("Falha ao salvar JSON em {}", out_path.display()))?;
+                println!("[+] Relatório JSON salvo em {}", out_path.display());
             }
             if let Some(md_path) = md {
                 fs::write(&md_path, render_markdown(&report))
-                    .with_context(|| format!("Failed to write markdown to {}", md_path.display()))?;
-                println!("[+] Markdown report saved to {}", md_path.display());
+                    .with_context(|| format!("Falha ao salvar Markdown em {}", md_path.display()))?;
+                println!("[+] Relatório Markdown salvo em {}", md_path.display());
             }
             if let Some(html_path) = html {
                 fs::write(&html_path, render_html(&report))
-                    .with_context(|| format!("Failed to write HTML report to {}", html_path.display()))?;
-                println!("[+] HTML dashboard saved to {}", html_path.display());
+                    .with_context(|| format!("Falha ao salvar HTML em {}", html_path.display()))?;
+                println!("[+] Dashboard HTML salvo em {}", html_path.display());
             }
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -335,14 +365,19 @@ fn main() -> Result<()> {
             } else {
                 pattern
             };
-            let re = Regex::new(&pat).context("Invalid regex pattern")?;
+            let re = Regex::new(&pat).context("Expressão regular inválida")?;
+            let empty_allow = HashSet::new();
             let opts = ScanOptions {
                 min_severity: Severity::Critical,
                 custom_regex: Some(&re),
+                exclude_regex: None,
                 ip_filter: ip.as_deref(),
+                category_filter: None,
+                allowlist: &empty_allow,
+                since: None,
+                until: None,
                 max_findings: 5000,
                 top_n: 10,
-                ..Default::default()
             };
             let report = analyze_paths(&path, &BUILTIN_RULES, &opts)?;
             print_banner();
@@ -352,7 +387,7 @@ fn main() -> Result<()> {
             let bundle = extract_iocs(&path)?;
             if let Some(out_path) = output {
                 fs::write(&out_path, serde_json::to_string_pretty(&bundle)?)?;
-                println!("[+] IoCs saved to {}", out_path.display());
+                println!("[+] IoCs salvos em {}", out_path.display());
             }
             if json {
                 println!("{}", serde_json::to_string_pretty(&bundle)?);
@@ -362,12 +397,18 @@ fn main() -> Result<()> {
             print_iocs(&bundle);
         }
         Commands::Timeline { path, ip } => {
+            let empty_allow = HashSet::new();
             let opts = ScanOptions {
                 min_severity: Severity::Info,
+                custom_regex: None,
+                exclude_regex: None,
                 ip_filter: ip.as_deref(),
+                category_filter: None,
+                allowlist: &empty_allow,
+                since: None,
+                until: None,
                 max_findings: 100,
                 top_n: 10,
-                ..Default::default()
             };
             let report = analyze_paths(&path, &BUILTIN_RULES, &opts)?;
             print_banner();
@@ -376,7 +417,7 @@ fn main() -> Result<()> {
         Commands::Rules { rules } => {
             let all = collect_rules(rules.as_ref())?;
             print_banner();
-            println!("\nDetection Rules ({}):\n", all.len());
+            println!("\nRegras de Detecção ({}):\n", all.len());
             for r in &all {
                 println!(
                     "  [{:8}] {:24} {:9} ({:7}) - {}",
@@ -390,8 +431,12 @@ fn main() -> Result<()> {
         }
         Commands::InitRules { output } => {
             fs::write(&output, sample_rules_yaml())
-                .with_context(|| format!("Failed to write {}", output.display()))?;
-            println!("[+] Sample YAML rules written to {}", output.display());
+                .with_context(|| format!("Falha ao gravar {}", output.display()))?;
+            println!("[+] Modelo de regras YAML salvo em {}", output.display());
+        }
+        Commands::Completions { shell } => {
+            let mut cmd = Cli::command();
+            generate(shell, &mut cmd, "loghound", &mut io::stdout());
         }
     }
 
