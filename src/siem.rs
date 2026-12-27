@@ -187,3 +187,35 @@ pub fn export_mitre_navigator(report: &AnalysisReport, path: &Path) -> Result<us
         .with_context(|| format!("Falha ao salvar MITRE Navigator layer em {}", path.display()))?;
     Ok(counts.len())
 }
+
+/// Envia resumo de alertas via Webhook HTTP/HTTPS (compatível com Discord, Slack e JSON genérico)
+pub fn send_webhook_alert(report: &AnalysisReport, url: &str) -> Result<()> {
+    let text = format!(
+        "LogHound v{} — Risco Geral: {} | {} arquivo(s) | {} linha(s) | {} achado(s) | {} correlação(ões)",
+        report.version,
+        report.overall_risk,
+        report.files_scanned,
+        report.total_lines,
+        report.findings.len(),
+        report.correlations.len()
+    );
+    let body = json!({
+        "content": text,
+        "text": text,
+        "risk": report.overall_risk,
+        "files_scanned": report.files_scanned,
+        "total_lines": report.total_lines,
+        "findings": report.findings.len(),
+        "correlations": report.correlations.len(),
+    })
+    .to_string();
+
+    let status = std::process::Command::new("curl")
+        .args(["-fsS", "-m", "10", "-X", "POST", "-H", "Content-Type: application/json", "-d", &body, url])
+        .status()
+        .context("Falha ao executar curl para envio de webhook")?;
+    if !status.success() {
+        anyhow::bail!("Webhook retornou status de erro ao enviar para {url}");
+    }
+    Ok(())
+}

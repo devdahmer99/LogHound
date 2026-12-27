@@ -60,10 +60,12 @@ static RE_NGINX_ACCESS: Lazy<Regex> = Lazy::new(|| {
 
 static RE_NGINX_ERROR: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r#"^(?P<ts>\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2})\s+\[(?P<level>\w+)\]\s+\d+#\d+:\s+\*\d+\s+(?P<msg>.*?)(?:,\s+client:\s+(?P<ip>[^,]+))?(?:,\s+server:\s*[^,]*)?(?:,\s+request:\s+"(?P<method>[A-Z]+)\s+(?P<path>\S+)(?:\s+HTTP/\S+)?")?"#,
+        r#"^(?P<ts>\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2})\s+\[(?P<level>\w+)\]\s+\d+#\d+:\s+\*\d+\s+(?P<msg>.*)$"#,
     )
     .unwrap()
 });
+static RE_NGINX_ERR_CLIENT: Lazy<Regex> = Lazy::new(|| Regex::new(r",\s*client:\s*([^,]+)").unwrap());
+static RE_NGINX_ERR_REQ: Lazy<Regex> = Lazy::new(|| Regex::new(r#",\s*request:\s*"([A-Z]+)\s+(\S+)(?:\s+HTTP/\S+)?""#).unwrap());
 
 static RE_SYSLOG: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
@@ -302,10 +304,15 @@ pub fn parse_line(file: &str, line_no: usize, raw: &str) -> ParsedEntry {
     // 7. Nginx Error Log
     if let Some(caps) = RE_NGINX_ERROR.captures(trimmed) {
         let msg = caps.name("msg").map(|m| m.as_str().to_string()).unwrap_or_default();
-        let ip = caps
-            .name("ip")
-            .map(|m| m.as_str().trim().to_string())
+        let ip = RE_NGINX_ERR_CLIENT
+            .captures(&msg)
+            .map(|c| c[1].trim().to_string())
             .filter(|s| !s.is_empty());
+        let (method, path) = if let Some(rc) = RE_NGINX_ERR_REQ.captures(&msg) {
+            (Some(rc[1].to_string()), Some(rc[2].to_string()))
+        } else {
+            (None, None)
+        };
         return ParsedEntry {
             file: file.to_string(),
             line_no,
@@ -313,8 +320,8 @@ pub fn parse_line(file: &str, line_no: usize, raw: &str) -> ParsedEntry {
             timestamp: caps.name("ts").map(|m| m.as_str().to_string()),
             level: caps.name("level").map(|m| m.as_str().to_uppercase()),
             ip,
-            method: caps.name("method").map(|m| m.as_str().to_string()),
-            path: caps.name("path").map(|m| m.as_str().to_string()),
+            method,
+            path,
             status: None,
             user: None,
             user_agent: None,

@@ -38,7 +38,7 @@ pub fn print_banner() {
     }
     println!(
         "  {} {} {} {} {}",
-        "v0.5.0".bright_green().bold(),
+        "v0.6.0".bright_green().bold(),
         "•".dimmed(),
         "Analisador Forense de Logs para Blue Team".white().bold(),
         "•".dimmed(),
@@ -362,6 +362,25 @@ pub fn render_html(report: &AnalysisReport) -> String {
         format!("<section><h2>Alertas de Correlação (Blue Team)</h2><table><thead><tr><th>Severidade</th><th>IP</th><th>Alerta</th><th>Detalhe</th></tr></thead><tbody>{corr_rows}</tbody></table></section>")
     };
 
+    let timeline_section = if report.timeline.is_empty() {
+        String::new()
+    } else {
+        let max_v = report.timeline.values().copied().max().unwrap_or(1).max(1) as f64;
+        let avg_v = report.timeline.values().sum::<usize>() as f64 / report.timeline.len() as f64;
+        let mut bars = String::new();
+        for (bucket, count) in &report.timeline {
+            let pct = ((*count as f64 / max_v) * 100.0).max(2.0);
+            let is_spike = report.timeline.len() >= 3 && (*count as f64) > (avg_v * 2.5);
+            let color = if is_spike { "#ef4444" } else { "#38bdf8" };
+            let tag = if is_spike { " [PICO]" } else { "" };
+            bars.push_str(&format!(
+                "<div class='trow'><span class='tlbl'>{}</span><div class='ttrack'><div class='tbar' style='width:{:.1}%;background:{}'></div></div><span class='tval'>{}{}</span></div>",
+                esc_html(bucket), pct, color, count, tag
+            ));
+        }
+        format!("<section><h2>Timeline de Atividade (picos em vermelho)</h2><div class='tl'>{bars}</div></section>")
+    };
+
     format!(
         r#"<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>LogHound v{ver} — Relatório Forense</title>
@@ -383,6 +402,9 @@ th{{color:var(--mu);font-weight:600;font-size:.78rem;text-transform:uppercase}}
 td.num,th.num{{text-align:right}}td.snip code{{word-break:break-all;color:#cbd5e1}}
 code{{background:#0b1120;padding:2px 6px;border-radius:5px;color:#7dd3fc;font-size:.83rem}}
 .badge{{display:inline-block;padding:2px 8px;border-radius:999px;font-size:.72rem;font-weight:700}}
+.tl{{display:flex;flex-direction:column;gap:6px}}.trow{{display:flex;align-items:center;gap:10px;font-size:.82rem}}
+.tlbl{{width:130px;color:var(--mu);font-family:monospace}}.ttrack{{flex:1;background:#0b1120;border-radius:6px;height:14px;overflow:hidden}}
+.tbar{{height:100%;border-radius:6px}}.tval{{width:90px;text-align:right;color:var(--tx);font-weight:600}}
 .critical{{background:#7f1d1d;color:#fecaca}}.high{{background:#7c2d12;color:#fed7aa}}
 .medium{{background:#713f12;color:#fef08a}}.low{{background:#0c4a6e;color:#bae6fd}}.info{{background:#1f2937;color:#d1d5db}}
 </style></head><body><div class="wrap">
@@ -396,6 +418,7 @@ code{{background:#0b1120;padding:2px 6px;border-radius:5px;color:#7dd3fc;font-si
   <div class="kpi"><div class="lbl">Baixa</div><div class="val" style="color:#38bdf8">{low}</div></div>
 </div>
 {corr_section}
+{timeline_section}
 <section><h2>Regras Acionadas</h2><table><thead><tr><th>Severidade</th><th>Regra</th><th>MITRE</th><th class="num">Ocorrências</th><th>Descrição</th></tr></thead><tbody>{rule_rows}</tbody></table></section>
 <section><h2>Top IPs Suspeitos / Ativos</h2><table><thead><tr><th>IP</th><th class="num">Reqs</th><th class="num">4xx/5xx</th><th class="num">Achados</th><th class="num">Regras</th><th class="num">Arqs</th><th class="num">Risco</th></tr></thead><tbody>{ip_rows}</tbody></table></section>
 <section><h2>Amostras de Evidências (até 100)</h2><table><thead><tr><th>Severidade</th><th>Regra</th><th>Local</th><th>Linha de Log</th></tr></thead><tbody>{find_rows}</tbody></table></section>
@@ -409,6 +432,7 @@ code{{background:#0b1120;padding:2px 6px;border-radius:5px;color:#7dd3fc;font-si
         med = med,
         low = low,
         corr_section = corr_section,
+        timeline_section = timeline_section,
         rule_rows = rule_rows,
         ip_rows = ip_rows,
         find_rows = find_rows

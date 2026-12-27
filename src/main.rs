@@ -4,6 +4,8 @@ mod report;
 mod rules;
 mod siem;
 mod sigma;
+#[cfg(test)]
+mod tests;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
@@ -29,6 +31,7 @@ use crate::rules::{
 };
 use crate::siem::{
     export_ecs_ndjson, export_mitre_navigator, export_wazuh_ndjson, mitre_tactic, send_syslog_udp,
+    send_webhook_alert,
 };
 use crate::sigma::load_sigma_path;
 
@@ -128,6 +131,9 @@ enum Commands {
         /// Envia alertas via Syslog UDP (ex.: 127.0.0.1:514) para Wazuh/Graylog/Splunk
         #[arg(long)]
         siem_syslog: Option<String>,
+        /// Envia resumo de alerta via Webhook HTTPS (Discord, Slack ou JSON genérico)
+        #[arg(long)]
+        webhook: Option<String>,
         /// Imprime o JSON bruto na saída padrão
         #[arg(long)]
         json: bool,
@@ -334,6 +340,7 @@ fn main() -> Result<()> {
             wazuh,
             ecs,
             siem_syslog,
+            webhook,
             json,
         } => {
             let compiled_rules = collect_rules(rules.as_ref(), sigma.as_ref())?;
@@ -385,6 +392,10 @@ fn main() -> Result<()> {
                 let n = send_syslog_udp(&report, addr)?;
                 println!("[+] {} alerta(s) enviado(s) via Syslog UDP para {}", n, addr);
             }
+            if let Some(ref wh_url) = webhook {
+                send_webhook_alert(&report, wh_url)?;
+                println!("[+] Alerta enviado via Webhook para {}", wh_url);
+            }
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
                 return Ok(());
@@ -414,10 +425,14 @@ fn main() -> Result<()> {
                 println!("[+] Layer MITRE ATT&CK Navigator salva em {} ({} técnica(s))", np.display(), n);
             }
             print_banner();
-            let mut by_tactic: BTreeMap<&str, Vec<(&str, usize)>> = BTreeMap::new();
+            let mut by_tactic: BTreeMap<&str, BTreeMap<&str, usize>> = BTreeMap::new();
             for r in &report.rule_hits {
                 if let Some(ref tid) = r.mitre {
-                    by_tactic.entry(mitre_tactic(tid)).or_default().push((tid.as_str(), r.count));
+                    *by_tactic
+                        .entry(mitre_tactic(tid))
+                        .or_default()
+                        .entry(tid.as_str())
+                        .or_insert(0) += r.count;
                 }
             }
             println!("\n{}", "── Mapeamento MITRE ATT&CK ────────────────────────────────────".bold());
@@ -425,7 +440,7 @@ fn main() -> Result<()> {
                 println!("  Nenhuma técnica MITRE mapeada nos achados.");
             } else {
                 for (tactic, items) in by_tactic {
-                    let sum: usize = items.iter().map(|(_, c)| c).sum();
+                    let sum: usize = items.values().sum();
                     println!("\n  {} ({} evento(s))", tactic.bright_cyan().bold(), sum);
                     for (tid, cnt) in items {
                         println!("    - {:10} {} ocorrência(s)", tid.bright_blue().bold(), cnt);
