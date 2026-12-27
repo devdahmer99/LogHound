@@ -1,0 +1,18 @@
+# LogHound — Custom Blue Team Rules Example
+# Usage: loghound scan /var/log/nginx --rules examples/custom-rules.yaml
+
+- id: CUSTOM_BACKUP_ACCESS
+  name: Backup Archive Download
+  category: web
+  severity: HIGH
+  mitre: T1530
+  description: Possible download of backup or database dump file.
+  pattern: "(?i)\\.(zip|tar\\.gz|sql|bak|dump)(\\?|$|\\s)"
+
+- id: CUSTOM_ADMIN_ENDPOINT
+  name: Admin Panel Access
+  category: auth
+  severity: MEDIUM
+  mitre: T1078
+  description: Access attempt to administrative panel or console.
+  pattern: "(?i)/(admin|painel|console|manager)(/|$|\\?)"
