@@ -1,0 +1,18 @@
+title: Suspicious Web Backup or Dump Probe
+id: 7a9c1e2f-4b5d-4f10-9a3b-1234567890ab
+status: experimental
+description: Detects HTTP requests targeting database dumps, archives, or sensitive backups.
+tags:
+  - attack.collection
+  - attack.t1530
+logsource:
+  category: webserver
+detection:
+  selection:
+    cs-uri-query|contains:
+      - ".sql"
+      - ".bak"
+      - ".tar.gz"
+      - "dump.zip"
+  condition: selection
+level: high

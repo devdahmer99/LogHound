@@ -187,6 +187,24 @@ pub static BUILTIN_RULES: Lazy<Vec<CompiledRule>> = Lazy::new(|| {
             description: "O servidor tentou abrir um arquivo inexistente.".into(),
             pattern: Regex::new(r"(?i)failed \(2: no such file or directory\)").unwrap(),
         },
+        CompiledRule {
+            id: "FW_BLOCKED_SCAN".into(),
+            name: "Bloqueio de Firewall (UFW / iptables / pfSense / FortiGate)".into(),
+            category: "firewall".into(),
+            severity: Severity::Medium,
+            mitre: Some("T1046".into()),
+            description: "Conexão bloqueada por regra de firewall (possível varredura de portas ou tráfego não autorizado).".into(),
+            pattern: Regex::new(r"(?i)(\[UFW BLOCK\]|\[UFW LIMIT BLOCK\]|,block,|action=(?:deny|drop|block|close)|,THREAT,)").unwrap(),
+        },
+        CompiledRule {
+            id: "FW_SENSITIVE_PORT".into(),
+            name: "Acesso / Sondagem em Porta Sensível".into(),
+            category: "firewall".into(),
+            severity: Severity::High,
+            mitre: Some("T1046".into()),
+            description: "Tráfego direcionado a porta crítica (SSH, Telnet, SMB, RDP, SQL, Redis, MongoDB).".into(),
+            pattern: Regex::new(r"(?i)(?:DPT|dstport)=(22|23|445|1433|3306|3389|5432|6379|27017)\b").unwrap(),
+        },
     ]
 });
 

@@ -7,6 +7,11 @@ use serde::Serialize;
 pub enum LogFormat {
     NginxAccess,
     NginxError,
+    DockerJson,
+    UfwIptables,
+    FortiGate,
+    PfSense,
+    PaloAlto,
     Syslog,
     Jsonl,
     Generic,
@@ -17,6 +22,11 @@ impl std::fmt::Display for LogFormat {
         match self {
             LogFormat::NginxAccess => write!(f, "nginx-access"),
             LogFormat::NginxError => write!(f, "nginx-error"),
+            LogFormat::DockerJson => write!(f, "docker-json"),
+            LogFormat::UfwIptables => write!(f, "ufw/iptables"),
+            LogFormat::FortiGate => write!(f, "fortigate"),
+            LogFormat::PfSense => write!(f, "pfsense/opnsense"),
+            LogFormat::PaloAlto => write!(f, "palo-alto"),
             LogFormat::Syslog => write!(f, "syslog/auth"),
             LogFormat::Jsonl => write!(f, "jsonl"),
             LogFormat::Generic => write!(f, "generic"),
@@ -62,18 +72,17 @@ static RE_SYSLOG: Lazy<Regex> = Lazy::new(|| {
     .unwrap()
 });
 
-static RE_IPV4: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b").unwrap()
-});
-
+static RE_UFW_SRC: Lazy<Regex> = Lazy::new(|| Regex::new(r"\bSRC=(\S+)").unwrap());
+static RE_UFW_DPT: Lazy<Regex> = Lazy::new(|| Regex::new(r"\bDPT=(\d+)").unwrap());
+static RE_UFW_PROTO: Lazy<Regex> = Lazy::new(|| Regex::new(r"\bPROTO=(\w+)").unwrap());
+static RE_FORTI_KV: Lazy<Regex> = Lazy::new(|| Regex::new(r#"(\w+)=(?:"([^"]*)"|(\S+))"#).unwrap());
+static RE_IPV4: Lazy<Regex> = Lazy::new(|| Regex::new(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b").unwrap());
 static RE_SSH_USER: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?:invalid user|for)\s+(?P<user>[A-Za-z0-9_.-]+)\s+from\s+(?P<ip>\d{1,3}(?:\.\d{1,3}){3})").unwrap()
 });
-
 static RE_GENERIC_TS: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(\d{4}[-/]\d{2}[-/]\d{2}[T\s]\d{2}:\d{2}:\d{2})").unwrap()
 });
-
 static RE_GENERIC_LEVEL: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)\b(CRITICAL|FATAL|ERROR|ERR|WARN|WARNING|INFO|DEBUG|NOTICE|ALERT)\b").unwrap()
 });
@@ -81,10 +90,21 @@ static RE_GENERIC_LEVEL: Lazy<Regex> = Lazy::new(|| {
 pub fn parse_line(file: &str, line_no: usize, raw: &str) -> ParsedEntry {
     let trimmed = raw.trim();
 
-    // 1. JSON / JSONL
+    // 1. Docker JSON log {"log":"...","stream":"stdout","time":"..."} ou JSONL genérico
     if trimmed.starts_with('{') && trimmed.ends_with('}') {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
             if let Some(obj) = val.as_object() {
+                if obj.contains_key("log") && obj.contains_key("stream") {
+                    let inner = obj.get("log").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let ts = obj.get("time").and_then(|v| v.as_str()).map(|s| s.to_string());
+                    let mut nested = parse_line(file, line_no, inner);
+                    nested.format = LogFormat::DockerJson;
+                    if nested.timestamp.is_none() {
+                        nested.timestamp = ts;
+                    }
+                    nested.raw = inner.to_string();
+                    return nested;
+                }
                 let get_str = |keys: &[&str]| -> Option<String> {
                     for k in keys {
                         if let Some(v) = obj.get(*k) {
@@ -111,7 +131,7 @@ pub fn parse_line(file: &str, line_no: usize, raw: &str) -> ParsedEntry {
                     format: LogFormat::Jsonl,
                     timestamp: get_str(&["timestamp", "time", "ts", "@timestamp", "date"]),
                     level: get_str(&["level", "severity", "lvl"]).map(|s| s.to_uppercase()),
-                    ip: get_str(&["ip", "client_ip", "remote_addr", "src_ip", "client"]),
+                    ip: get_str(&["ip", "client_ip", "remote_addr", "src_ip", "client", "srcip"]),
                     method: get_str(&["method", "http_method"]),
                     path: get_str(&["path", "uri", "url", "endpoint"]),
                     status,
@@ -124,7 +144,129 @@ pub fn parse_line(file: &str, line_no: usize, raw: &str) -> ParsedEntry {
         }
     }
 
-    // 2. Nginx / Apache Access Log
+    // 2. Fortinet FortiGate (key=value com srcip= e action=/devname=)
+    if trimmed.contains("srcip=") && (trimmed.contains("devname=") || trimmed.contains("dstport=")) {
+        let mut date = None;
+        let mut time = None;
+        let mut srcip = None;
+        let mut dstport = None;
+        let mut action = None;
+        let mut level = None;
+        for cap in RE_FORTI_KV.captures_iter(trimmed) {
+            let k = &cap[1];
+            let v = cap.get(2).or_else(|| cap.get(3)).map(|m| m.as_str()).unwrap_or("");
+            match k {
+                "date" => date = Some(v.to_string()),
+                "time" => time = Some(v.to_string()),
+                "srcip" => srcip = Some(v.to_string()),
+                "dstport" => dstport = Some(v.to_string()),
+                "action" => action = Some(v.to_string()),
+                "level" => level = Some(v.to_uppercase()),
+                _ => {}
+            }
+        }
+        let ts = match (date, time) {
+            (Some(d), Some(t)) => Some(format!("{d} {t}")),
+            _ => None,
+        };
+        return ParsedEntry {
+            file: file.to_string(),
+            line_no,
+            format: LogFormat::FortiGate,
+            timestamp: ts,
+            level: level.or_else(|| Some("INFO".into())),
+            ip: srcip,
+            method: action,
+            path: dstport.map(|p| format!("port/{p}")),
+            status: None,
+            user: None,
+            user_agent: None,
+            message: trimmed.to_string(),
+            raw: raw.to_string(),
+        };
+    }
+
+    // 3. Palo Alto Networks (CSV contendo ,TRAFFIC, ou ,THREAT,)
+    if trimmed.contains(",TRAFFIC,") || trimmed.contains(",THREAT,") {
+        let cols: Vec<&str> = trimmed.split(',').collect();
+        if cols.len() > 12 {
+            let ts = cols.get(1).map(|s| s.to_string());
+            let ip = cols.get(7).filter(|s| !s.is_empty()).map(|s| s.to_string());
+            let dport = cols.get(25).filter(|s| !s.is_empty()).map(|s| format!("port/{s}"));
+            let is_threat = trimmed.contains(",THREAT,");
+            return ParsedEntry {
+                file: file.to_string(),
+                line_no,
+                format: LogFormat::PaloAlto,
+                timestamp: ts,
+                level: Some(if is_threat { "WARN".into() } else { "INFO".into() }),
+                ip,
+                method: Some(if is_threat { "THREAT".into() } else { "TRAFFIC".into() }),
+                path: dport,
+                status: None,
+                user: None,
+                user_agent: None,
+                message: trimmed.to_string(),
+                raw: raw.to_string(),
+            };
+        }
+    }
+
+    // 4. UFW / iptables / netfilter
+    if trimmed.contains("SRC=") && trimmed.contains("DST=") && (trimmed.contains("PROTO=") || trimmed.contains("[UFW")) {
+        let ts = RE_SYSLOG.captures(trimmed).and_then(|c| c.name("ts").map(|m| m.as_str().to_string()))
+            .or_else(|| RE_GENERIC_TS.captures(trimmed).map(|m| m[1].to_string()));
+        let ip = RE_UFW_SRC.captures(trimmed).map(|c| c[1].to_string());
+        let proto = RE_UFW_PROTO.captures(trimmed).map(|c| c[1].to_string());
+        let dpt = RE_UFW_DPT.captures(trimmed).map(|c| c[1].to_string());
+        let action = if trimmed.contains("BLOCK") || trimmed.contains("DROP") || trimmed.contains("REJECT") {
+            "BLOCK"
+        } else {
+            "ALLOW"
+        };
+        return ParsedEntry {
+            file: file.to_string(),
+            line_no,
+            format: LogFormat::UfwIptables,
+            timestamp: ts,
+            level: Some(if action == "BLOCK" { "WARN".into() } else { "INFO".into() }),
+            ip,
+            method: Some(format!("{}{}", action, proto.map(|p| format!("/{p}")).unwrap_or_default())),
+            path: dpt.map(|p| format!("port/{p}")),
+            status: None,
+            user: None,
+            user_agent: None,
+            message: trimmed.to_string(),
+            raw: raw.to_string(),
+        };
+    }
+
+    // 5. pfSense / OPNsense filterlog
+    if trimmed.contains("filterlog") && (trimmed.contains(",block,") || trimmed.contains(",pass,")) {
+        let ts = RE_SYSLOG.captures(trimmed).and_then(|c| c.name("ts").map(|m| m.as_str().to_string()));
+        let action = if trimmed.contains(",block,") { "BLOCK" } else { "PASS" };
+        let ip = trimmed
+            .split("filterlog")
+            .nth(1)
+            .and_then(|rest| RE_IPV4.captures(rest).map(|m| m[1].to_string()));
+        return ParsedEntry {
+            file: file.to_string(),
+            line_no,
+            format: LogFormat::PfSense,
+            timestamp: ts,
+            level: Some(if action == "BLOCK" { "WARN".into() } else { "INFO".into() }),
+            ip,
+            method: Some(action.to_string()),
+            path: None,
+            status: None,
+            user: None,
+            user_agent: None,
+            message: trimmed.to_string(),
+            raw: raw.to_string(),
+        };
+    }
+
+    // 6. Nginx / Apache Access Log
     if let Some(caps) = RE_NGINX_ACCESS.captures(trimmed) {
         let user = caps
             .name("user")
@@ -157,7 +299,7 @@ pub fn parse_line(file: &str, line_no: usize, raw: &str) -> ParsedEntry {
         };
     }
 
-    // 3. Nginx Error Log
+    // 7. Nginx Error Log
     if let Some(caps) = RE_NGINX_ERROR.captures(trimmed) {
         let msg = caps.name("msg").map(|m| m.as_str().to_string()).unwrap_or_default();
         let ip = caps
@@ -181,7 +323,7 @@ pub fn parse_line(file: &str, line_no: usize, raw: &str) -> ParsedEntry {
         };
     }
 
-    // 4. Syslog / auth.log
+    // 8. Syslog / auth.log
     if let Some(caps) = RE_SYSLOG.captures(trimmed) {
         let msg = caps.name("msg").map(|m| m.as_str().to_string()).unwrap_or_default();
         let (user, ip) = if let Some(sc) = RE_SSH_USER.captures(&msg) {
@@ -219,7 +361,7 @@ pub fn parse_line(file: &str, line_no: usize, raw: &str) -> ParsedEntry {
         };
     }
 
-    // 5. Generic plaintext log fallback
+    // 9. Fallback genérico
     ParsedEntry {
         file: file.to_string(),
         line_no,

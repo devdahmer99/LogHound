@@ -7,35 +7,33 @@
  | |_| (_) | (_| | |  _  | (_) | |_| | | | | (_| |
  |____\___/ \__, | |_| |_|\___/ \__,_|_| |_|\__,_|
             |___/                                 
-  v0.4.0 • Analisador Forense de Logs para Blue Team • Feito em Rust
+  v0.5.0 • Analisador Forense de Logs para Blue Team • Feito em Rust
 ```
 
 ![Rust](https://img.shields.io/badge/Feito%20em-Rust-orange?style=flat-square&logo=rust)
 ![Licença](https://img.shields.io/badge/Licen%C3%A7a-MIT-blue?style=flat-square)
-![Foco](https://img.shields.io/badge/Foco-Blue%20Team%20%2F%20DFIR-0ea5e9?style=flat-square)
+![Foco](https://img.shields.io/badge/Foco-Blue%20Team%20%2F%20SOC%20%2F%20DFIR-0ea5e9?style=flat-square)
 
-**LogHound** é um analisador forense de logs, motor de correlação e caçador de IoCs feito em **Rust**, 100% em **português (pt-BR)**, projetado para analistas de **Blue Team**, **SOC** e **Resposta a Incidentes (DFIR)**.
-
-Analise logs em texto puro ou comprimidos (`.gz`) em paralelo com todos os núcleos da CPU — com tags **MITRE ATT&CK**, correlação entre múltiplos arquivos, monitoramento em tempo real, leitura via pipe (`stdin`) e relatórios executivos em **HTML / Markdown / JSON**.
+**LogHound** é um analisador forense de logs, motor **Sigma / MITRE ATT&CK**, correlator e integrador **SIEM** feito em **Rust**, 100% em **português (pt-BR)**, projetado para analistas de **Blue Team**, **SOC** e **Resposta a Incidentes (DFIR)**.
 
 ---
 
 ## Recursos
 
 - **Paralelismo nativo (`rayon`):** varredura multi-core de pastas grandes com `.log` e `.gz`.
-- **Múltiplos formatos automáticos:** Nginx/Apache Access, Nginx Error, Syslog / Linux `auth.log`, JSON/JSONL e logs genéricos.
-- **Leitura direta via pipe (`stdin`):** encadeie com `journalctl`, `docker logs`, `cat` ou `zcat` usando `-`.
-- **Allowlist de IPs (`--allowlist`):** ignore IPs confiáveis (monitoramento, escritório, CDN) para eliminar ruído.
-- **Janela de tempo (`--since` / `--until`):** recorte exatamente o período do incidente.
-- **Motor de Correlação Blue Team:**
-  - `CORR_BRUTE_SUCCESS` (**CRÍTICA**) — falhas de autenticação/401 seguidas de HTTP 200 ou login aceito do mesmo IP.
-  - `CORR_MULTI_VECTOR` (**ALTA**) — IP que acionou 3+ regras distintas.
-  - `CORR_CROSS_FILE` (**MÉDIA**) — mesmo IP suspeito presente em múltiplos arquivos de log.
-- **Tags MITRE ATT&CK** em todas as regras embutidas.
-- **Regras customizadas em YAML** (`--rules minhas-regras.yaml` ou `loghound init-rules`).
-- **Monitoramento ao vivo (`watch`):** estilo `tail -f` com suporte a rotação/truncamento.
-- **Extrator de IoCs (`ioc`):** IPv4, URLs, e-mails, MD5, SHA-1 e SHA-256 únicos.
-- **Autocompletar (`completions`):** suporte para `bash`, `zsh`, `fish`, `powershell` e `elvish`.
+- **Parsers Nativos:**
+  - **Web:** Nginx/Apache Access, Nginx Error
+  - **Containers:** **Docker JSON logs** (desempacota `log` interno automaticamente)
+  - **Firewalls:** **UFW / iptables / netfilter**, **Fortinet FortiGate**, **pfSense / OPNsense (`filterlog`)** e **Palo Alto Networks (`TRAFFIC`/`THREAT`)**
+  - **Sistema / Genérico:** Syslog / Linux `auth.log`, JSON/JSONL e texto puro
+- **Suporte a Sigma Rules (`--sigma`):** carrega arquivos `.yml`/`.yaml` ou pastas recursivas, extraindo automaticamente severidade e tags `attack.tXXXX` (MITRE ATT&CK).
+- **Integração MITRE ATT&CK (`mitre`):** agrupa achados por tática e técnica e exporta **Layer JSON do ATT&CK Navigator** (`--navigator layer.json`).
+- **Integração com SIEM:**
+  - **Wazuh (`--wazuh alerts.ndjson`):** NDJSON compatível com `<localfile><log_format>json</log_format>` no `ossec.conf`.
+  - **Elastic / Kibana (`--ecs alerts-ecs.ndjson`):** Elastic Common Schema (ECS) NDJSON.
+  - **Syslog UDP (`--siem-syslog host:514`):** compatível com **Wazuh**, **Graylog**, **QRadar**, **Splunk** e **ELK**.
+- **Motor de Correlação Blue Team:** `CORR_BRUTE_SUCCESS` (**CRÍTICA**), `CORR_MULTI_VECTOR` (**ALTA**) e `CORR_CROSS_FILE` (**MÉDIA**).
+- **Pipe via `stdin` (`-`)**, **Allowlist de IPs (`--allowlist`)**, **Janela de tempo (`--since`/`--until`)**, **Monitoramento ao vivo (`watch`)**, **Extrator de IoCs (`ioc`)** e **Autocompletar (`completions`)**.
 - **Relatórios prontos:** terminal colorido, **dashboard HTML dark-mode** (`--html`), **Markdown** (`--md`) e **JSON** (`-o` / `--json`).
 
 ---
@@ -50,8 +48,6 @@ mkdir -p ~/.local/bin
 ln -sf "$(pwd)/target/release/loghound" ~/.local/bin/loghound
 ```
 
-Certifique-se de que `~/.local/bin` esteja no seu `$PATH`.
-
 ---
 
 ## Exemplos Rápidos
@@ -60,36 +56,41 @@ Certifique-se de que `~/.local/bin` esteja no seu `$PATH`.
 # Abrir o banner e exemplos rápidos
 loghound
 
-# Scan instantâneo sem subcomando
+# Scan instantâneo sem subcomando (arquivo, pasta ou '-')
 loghound /var/log/nginx/access.log
+journalctl -u ufw | loghound -
 
-# Ler direto de um pipe (stdin)
-docker logs meu_app 2>&1 | loghound -
+# Usar Sigma Rules (arquivo ou pasta recursiva)
+loghound scan /var/log --sigma examples/sigma-example.yml
 
-# Dashboard executivo HTML dark-mode
-loghound scan /var/log/nginx --html relatorio.html
+# Gerar mapa MITRE ATT&CK + Layer do ATT&CK Navigator
+loghound mitre /var/log --navigator mitre-layer.json
 
-# Filtrar por severidade, janela de tempo e allowlist
-loghound scan /var/log --severity high --since "2026-12-26 10:00:00" --until "2026-12-26 18:00:00" --allowlist ips-confiaveis.txt
+# Integrar com Wazuh SIEM (NDJSON) ou Elastic (ECS)
+loghound scan /var/log --wazuh wazuh-alerts.ndjson --ecs ecs-alerts.ndjson
 
-# Focar em um único IP e exportar Markdown + JSON
-loghound scan /var/log --ip 198.51.100.77 --md incidente.md -o incidente.json
+# Enviar alertas via Syslog UDP (Wazuh, Graylog, Splunk, QRadar)
+loghound scan /var/log --siem-syslog 127.0.0.1:514
 
-# Monitorar um arquivo em tempo real
-loghound watch /var/log/auth.log
+# Dashboard HTML dark-mode + janela de tempo + allowlist
+loghound scan /var/log --since "2026-12-26 10:00:00" --until "2026-12-26 18:00:00" --allowlist ips.txt --html relatorio.html
 
-# Caçar padrão regex customizado (case-insensitive)
-loghound hunt /var/log/nginx -p "wp-includes|xmlrpc|\.env" -i
+# Monitorar em tempo real com Sigma Rules
+loghound watch /var/log/auth.log --sigma ./regras-sigma
 
-# Extrair IoCs únicos (IPs, URLs, e-mails e hashes)
+# Extrair IoCs únicos (IPv4, URLs, e-mails, MD5/SHA-1/SHA-256)
 loghound ioc /var/log/nginx --json
+```
 
-# Histograma de atividade por hora
-loghound timeline /var/log/nginx/access.log
+---
 
-# Gerar autocompletar para Zsh / Bash
-loghound completions zsh > ~/.zfunc/_loghound
-loghound completions bash > /etc/bash_completion.d/loghound
+## Integração rápida com Wazuh (`ossec.conf`)
+
+```xml
+<localfile>
+  <log_format>json</log_format>
+  <location>/var/log/loghound/wazuh-alerts.ndjson</location>
+</localfile>
 ```
 
 ---

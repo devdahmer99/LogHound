@@ -2,8 +2,10 @@ mod analyzer;
 mod parser;
 mod report;
 mod rules;
+mod siem;
+mod sigma;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
 use std::path::PathBuf;
@@ -25,12 +27,16 @@ use crate::report::{
 use crate::rules::{
     evaluate_entry, load_custom_rules, sample_rules_yaml, CompiledRule, Severity, BUILTIN_RULES,
 };
+use crate::siem::{
+    export_ecs_ndjson, export_mitre_navigator, export_wazuh_ndjson, mitre_tactic, send_syslog_udp,
+};
+use crate::sigma::load_sigma_path;
 
 #[derive(Parser)]
 #[command(
     name = "loghound",
     version,
-    about = "Analisador forense de logs, motor de correlação e caçador de IoCs para Blue Team em Rust"
+    about = "Analisador forense de logs, motor Sigma/MITRE e integração SIEM para Blue Team em Rust"
 )]
 struct Cli {
     /// Desativa cores ANSI na saída
@@ -64,14 +70,14 @@ impl From<SeverityArg> for Severity {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Analisa arquivos ou pastas de logs em paralelo (suporta .gz e '-' via stdin)
+    /// Analisa arquivos/pastas em paralelo (.log, .gz, Docker, UFW/iptables, FortiGate, pfSense, Palo Alto e '-')
     Scan {
         /// Caminho do arquivo, pasta ou '-' para ler da entrada padrão (pipe)
         path: PathBuf,
         /// Severidade mínima a exibir
         #[arg(short, long, value_enum, default_value_t = SeverityArg::Low)]
         severity: SeverityArg,
-        /// Filtra por categoria (web, auth, recon, infra, secrets)
+        /// Filtra por categoria (web, auth, recon, infra, secrets, firewall, sigma)
         #[arg(short, long)]
         category: Option<String>,
         /// Filtra toda a análise para um único IP de origem
@@ -89,13 +95,16 @@ enum Commands {
         /// Data/hora final (ex.: "2026-12-26 18:00:00")
         #[arg(long)]
         until: Option<String>,
-        /// Carrega regras adicionais de um arquivo YAML
+        /// Carrega regras customizadas em YAML
         #[arg(short, long)]
         rules: Option<PathBuf>,
+        /// Carrega Sigma Rules (.yml/.yaml ou pasta recursiva)
+        #[arg(long)]
+        sigma: Option<PathBuf>,
         /// Quantidade máxima de amostras exibidas no terminal
         #[arg(short, long, default_value_t = 25)]
         limit: usize,
-        /// Máximo de achados mantidos em memória / exportação JSON
+        /// Máximo de achados mantidos em memória / exportação
         #[arg(long, default_value_t = 5000)]
         max_findings: usize,
         /// Top N IPs e rotas exibidos
@@ -110,9 +119,29 @@ enum Commands {
         /// Exporta dashboard executivo dark-mode em HTML
         #[arg(long)]
         html: Option<PathBuf>,
+        /// Exporta alertas em NDJSON compatível com Wazuh SIEM
+        #[arg(long)]
+        wazuh: Option<PathBuf>,
+        /// Exporta alertas em Elastic Common Schema (ECS) NDJSON
+        #[arg(long)]
+        ecs: Option<PathBuf>,
+        /// Envia alertas via Syslog UDP (ex.: 127.0.0.1:514) para Wazuh/Graylog/Splunk
+        #[arg(long)]
+        siem_syslog: Option<String>,
         /// Imprime o JSON bruto na saída padrão
         #[arg(long)]
         json: bool,
+    },
+    /// Exibe o mapeamento MITRE ATT&CK (táticas/técnicas) e exporta Layer do ATT&CK Navigator
+    Mitre {
+        /// Caminho do arquivo, pasta ou '-' para ler via stdin
+        path: PathBuf,
+        /// Carrega Sigma Rules (.yml/.yaml ou pasta)
+        #[arg(long)]
+        sigma: Option<PathBuf>,
+        /// Exporta arquivo JSON compatível com o MITRE ATT&CK Navigator
+        #[arg(long)]
+        navigator: Option<PathBuf>,
     },
     /// Monitora um log em tempo real (tipo tail -f) com alertas instantâneos
     Watch {
@@ -121,9 +150,12 @@ enum Commands {
         /// Severidade mínima para alertar
         #[arg(short, long, value_enum, default_value_t = SeverityArg::Low)]
         severity: SeverityArg,
-        /// Carrega regras adicionais de um arquivo YAML
+        /// Carrega regras adicionais em YAML
         #[arg(short, long)]
         rules: Option<PathBuf>,
+        /// Carrega Sigma Rules (.yml/.yaml ou pasta)
+        #[arg(long)]
+        sigma: Option<PathBuf>,
     },
     /// Caça qualquer padrão regex em arquivos ou pastas (suporta .gz e '-')
     Hunt {
@@ -161,10 +193,12 @@ enum Commands {
         #[arg(long)]
         ip: Option<String>,
     },
-    /// Lista todas as regras embutidas (e opcionais em YAML)
+    /// Lista todas as regras embutidas (e opcionais em YAML / Sigma)
     Rules {
         #[arg(short, long)]
         rules: Option<PathBuf>,
+        #[arg(long)]
+        sigma: Option<PathBuf>,
     },
     /// Gera um modelo de regras customizadas em YAML
     InitRules {
@@ -178,11 +212,14 @@ enum Commands {
     },
 }
 
-fn collect_rules(custom: Option<&PathBuf>) -> Result<Vec<CompiledRule>> {
+fn collect_rules(custom: Option<&PathBuf>, sigma: Option<&PathBuf>) -> Result<Vec<CompiledRule>> {
     let mut all = BUILTIN_RULES.clone();
     if let Some(p) = custom {
-        let extra = load_custom_rules(p)?;
-        all.extend(extra);
+        all.extend(load_custom_rules(p)?);
+    }
+    if let Some(sp) = sigma {
+        let srules = load_sigma_path(sp)?;
+        all.extend(srules);
     }
     Ok(all)
 }
@@ -227,11 +264,7 @@ fn watch_file(path: &PathBuf, rules: &[CompiledRule], min_sev: Severity) -> Resu
                     Severity::Low => "BAIXA".cyan(),
                     Severity::Info => "INFO".normal(),
                 };
-                let mitre = h
-                    .mitre
-                    .as_deref()
-                    .map(|m| format!(" [{m}]"))
-                    .unwrap_or_default();
+                let mitre = h.mitre.as_deref().map(|m| format!(" [{m}]")).unwrap_or_default();
                 println!("[{:8}] {}{} {}", sev, h.rule_id.bright_white().bold(), mitre.bright_blue(), h.snippet);
             }
         } else {
@@ -243,22 +276,21 @@ fn watch_file(path: &PathBuf, rules: &[CompiledRule], min_sev: Severity) -> Resu
 fn print_quick_examples() {
     println!("\n{}", "Exemplos Rápidos:".bright_cyan().bold());
     println!("  {}  {}", "loghound ~/Downloads/nginx.error.log".bright_white(), "# scan instantâneo sem subcomando".dimmed());
-    println!("  {}  {}", "journalctl -u nginx | loghound -".bright_white(), "# leitura direta via pipe (stdin)".dimmed());
-    println!("  {}  {}", "loghound scan /var/log/nginx --html report.html".bright_white(), "# dashboard HTML dark-mode".dimmed());
+    println!("  {}  {}", "loghound scan /var/log --sigma ./sigma-rules".bright_white(), "# carrega Sigma Rules".dimmed());
+    println!("  {}  {}", "loghound scan /var/log --wazuh alerts.ndjson".bright_white(), "# exporta p/ Wazuh SIEM".dimmed());
+    println!("  {}  {}", "loghound mitre /var/log --navigator layer.json".bright_white(), "# mapa MITRE ATT&CK".dimmed());
+    println!("  {}  {}", "journalctl -u ufw | loghound -".bright_white(), "# analisa UFW/Docker via pipe".dimmed());
     println!("  {}  {}", "loghound watch /var/log/auth.log".bright_white(), "# monitoramento em tempo real".dimmed());
-    println!("  {}  {}", "loghound ioc /var/log/nginx --json".bright_white(), "# extrai IPs, URLs e hashes".dimmed());
-    println!("  {}  {}", "loghound completions zsh > ~/.zfunc/_loghound".bright_white(), "# autocompletar no Zsh".dimmed());
     println!();
 }
 
 fn main() -> Result<()> {
-    // Uso direto sem subcomando: `loghound <caminho>` ou `loghound --no-color -`
     let mut raw_args: Vec<String> = std::env::args().collect();
     if let Some(pos) = raw_args.iter().skip(1).position(|a| a != "--no-color") {
         let idx = pos + 1;
         let first = raw_args[idx].as_str();
         let known = [
-            "scan", "watch", "hunt", "ioc", "timeline", "rules", "init-rules",
+            "scan", "mitre", "watch", "hunt", "ioc", "timeline", "rules", "init-rules",
             "completions", "help", "-h", "--help", "-V", "--version",
         ];
         if first == "-" || (!known.contains(&first) && !first.starts_with('-') && PathBuf::from(first).exists()) {
@@ -292,15 +324,19 @@ fn main() -> Result<()> {
             since,
             until,
             rules,
+            sigma,
             limit,
             max_findings,
             top,
             output,
             md,
             html,
+            wazuh,
+            ecs,
+            siem_syslog,
             json,
         } => {
-            let compiled_rules = collect_rules(rules.as_ref())?;
+            let compiled_rules = collect_rules(rules.as_ref(), sigma.as_ref())?;
             let allow_set = match allowlist {
                 Some(ref ap) => load_allowlist(ap)?,
                 None => HashSet::new(),
@@ -337,6 +373,18 @@ fn main() -> Result<()> {
                     .with_context(|| format!("Falha ao salvar HTML em {}", html_path.display()))?;
                 println!("[+] Dashboard HTML salvo em {}", html_path.display());
             }
+            if let Some(wp) = wazuh {
+                let n = export_wazuh_ndjson(&report, &wp)?;
+                println!("[+] Wazuh NDJSON salvo em {} ({} evento(s))", wp.display(), n);
+            }
+            if let Some(ep) = ecs {
+                let n = export_ecs_ndjson(&report, &ep)?;
+                println!("[+] Elastic ECS NDJSON salvo em {} ({} evento(s))", ep.display(), n);
+            }
+            if let Some(ref addr) = siem_syslog {
+                let n = send_syslog_udp(&report, addr)?;
+                println!("[+] {} alerta(s) enviado(s) via Syslog UDP para {}", n, addr);
+            }
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
                 return Ok(());
@@ -345,26 +393,52 @@ fn main() -> Result<()> {
             print_summary(&report);
             print_findings(&report, limit);
         }
-        Commands::Watch {
-            path,
-            severity,
-            rules,
-        } => {
-            let compiled_rules = collect_rules(rules.as_ref())?;
+        Commands::Mitre { path, sigma, navigator } => {
+            let compiled_rules = collect_rules(None, sigma.as_ref())?;
+            let empty_allow = HashSet::new();
+            let opts = ScanOptions {
+                min_severity: Severity::Low,
+                custom_regex: None,
+                exclude_regex: None,
+                ip_filter: None,
+                category_filter: None,
+                allowlist: &empty_allow,
+                since: None,
+                until: None,
+                max_findings: 5000,
+                top_n: 10,
+            };
+            let report = analyze_paths(&path, &compiled_rules, &opts)?;
+            if let Some(ref np) = navigator {
+                let n = export_mitre_navigator(&report, np)?;
+                println!("[+] Layer MITRE ATT&CK Navigator salva em {} ({} técnica(s))", np.display(), n);
+            }
+            print_banner();
+            let mut by_tactic: BTreeMap<&str, Vec<(&str, usize)>> = BTreeMap::new();
+            for r in &report.rule_hits {
+                if let Some(ref tid) = r.mitre {
+                    by_tactic.entry(mitre_tactic(tid)).or_default().push((tid.as_str(), r.count));
+                }
+            }
+            println!("\n{}", "── Mapeamento MITRE ATT&CK ────────────────────────────────────".bold());
+            if by_tactic.is_empty() {
+                println!("  Nenhuma técnica MITRE mapeada nos achados.");
+            } else {
+                for (tactic, items) in by_tactic {
+                    let sum: usize = items.iter().map(|(_, c)| c).sum();
+                    println!("\n  {} ({} evento(s))", tactic.bright_cyan().bold(), sum);
+                    for (tid, cnt) in items {
+                        println!("    - {:10} {} ocorrência(s)", tid.bright_blue().bold(), cnt);
+                    }
+                }
+            }
+        }
+        Commands::Watch { path, severity, rules, sigma } => {
+            let compiled_rules = collect_rules(rules.as_ref(), sigma.as_ref())?;
             watch_file(&path, &compiled_rules, severity.into())?;
         }
-        Commands::Hunt {
-            path,
-            pattern,
-            ignore_case,
-            ip,
-            limit,
-        } => {
-            let pat = if ignore_case {
-                format!("(?i){pattern}")
-            } else {
-                pattern
-            };
+        Commands::Hunt { path, pattern, ignore_case, ip, limit } => {
+            let pat = if ignore_case { format!("(?i){pattern}") } else { pattern };
             let re = Regex::new(&pat).context("Expressão regular inválida")?;
             let empty_allow = HashSet::new();
             let opts = ScanOptions {
@@ -414,13 +488,13 @@ fn main() -> Result<()> {
             print_banner();
             print_timeline(&report);
         }
-        Commands::Rules { rules } => {
-            let all = collect_rules(rules.as_ref())?;
+        Commands::Rules { rules, sigma } => {
+            let all = collect_rules(rules.as_ref(), sigma.as_ref())?;
             print_banner();
             println!("\nRegras de Detecção ({}):\n", all.len());
             for r in &all {
                 println!(
-                    "  [{:8}] {:24} {:9} ({:7}) - {}",
+                    "  [{:8}] {:24} {:9} ({:8}) - {}",
                     r.severity,
                     r.id,
                     r.mitre.as_deref().unwrap_or("-"),

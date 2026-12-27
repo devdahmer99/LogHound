@@ -38,7 +38,7 @@ pub fn print_banner() {
     }
     println!(
         "  {} {} {} {} {}",
-        "v0.4.0".bright_green().bold(),
+        "v0.5.0".bright_green().bold(),
         "•".dimmed(),
         "Analisador Forense de Logs para Blue Team".white().bold(),
         "•".dimmed(),
